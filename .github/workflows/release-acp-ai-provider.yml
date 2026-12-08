@@ -1,0 +1,51 @@
+# Builds the npm package of acp-ai-provider and attaches it to a GitHub release.
+# Nothing is published to npm or JSR. The tag must name the version in deno.json.
+name: Release acp-ai-provider tarball
+
+on:
+  push:
+    tags:
+      - "acp-ai-provider-v*"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: packages/acp-ai-provider
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check that the tag matches the version
+        run: test "$GITHUB_REF_NAME" = "acp-ai-provider-v$(node -p 'require("./deno.json").version')"
+
+      - name: Test
+        run: |
+          deno check mod.ts
+          deno task test
+
+      - name: Build the tarball
+        run: |
+          npm install --global esbuild@0.25.12 typescript@5.9.3
+          mkdir "$RUNNER_TEMP/pack"
+          ./scripts/pack-npm.sh "$RUNNER_TEMP/pack"
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/pack/*.tgz \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --latest=false \
+            --notes "A patched build of @mcpc-tech/acp-ai-provider (MIT). Not published to npm."

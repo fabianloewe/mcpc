@@ -364,6 +364,35 @@ const provider = createACPProvider({
 });
 ```
 
+#### Reusing One Agent Process Across Sessions
+
+Starting an agent process takes far longer than starting a session. With
+`persistSession`, `resetSession()` closes the current session (`session/close`)
+and keeps the process, so the next call gets a new session on it with its own
+tools and model:
+
+```typescript
+const provider = createACPProvider({
+  command,
+  args,
+  session,
+  persistSession: true,
+});
+
+await generateText({ model: provider.languageModel("haiku"), prompt: "Hi" });
+
+if (provider.canCloseSession()) {
+  await provider.resetSession(); // back to the agent's default model
+} else {
+  provider.cleanup();
+}
+```
+
+Call it after each turn that must not carry over, including one that ended on a
+client tool call: the agent keeps working on that turn until the session is
+closed. A provider serves one session at a time. Check `isAgentRunning()` before
+reusing an idle process, and call `cleanup()` if `resetSession()` throws.
+
 #### Multi-Session Management (Server/API Pattern)
 
 For server applications handling multiple concurrent users, manage sessions in a

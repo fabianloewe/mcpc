@@ -6,6 +6,7 @@ import type {
   LanguageModelV3StreamPart,
 } from "@ai-sdk/provider";
 import {
+  type AgentCapabilities,
   type Client,
   ClientSideConnection,
   type InitializeRequest,
@@ -138,6 +139,19 @@ function toCatchableError(error: unknown, stderrText?: string): Error {
   return err;
 }
 
+/** A promise that rejects when `child` ends or cannot be started. */
+function rejectOnExit(child: ChildProcess): Promise<never> {
+  const exit = new Promise<never>((_, reject) => {
+    child.once("exit", (code, signal) => {
+      reject(new Error(`The agent process exited (${signal ?? code})`));
+    });
+    child.once("error", reject);
+  });
+  // Nothing may be waiting when it ends.
+  exit.catch(() => {});
+  return exit;
+}
+
 /**
  * The name of the provider tool used to represent ACP agent tool calls.
  */
@@ -260,6 +274,11 @@ export class ACPLanguageModel implements LanguageModelV3 {
   private currentModelId: string | null = null;
   private currentModeId: string | null = null;
   private isFreshSession = true;
+  private agentCapabilities: AgentCapabilities | null = null;
+  // Rejects when the agent process ends; the SDK would leave requests pending.
+  private agentExit: Promise<never> | null = null;
+  // After resetSession(), `existingSessionId` must not be loaded again.
+  private sessionWasReset = false;
 
   // Serializes prompt turns across doStream/doGenerate calls. A new turn only
   // starts after the previous one has fully drained (e.g. after abort/cancel).
@@ -495,6 +514,8 @@ export class ACPLanguageModel implements LanguageModelV3 {
         throw new Error("Failed to spawn agent process with stdio");
       }
 
+      this.agentExit = rejectOnExit(this.agentProcess);
+
       this.stderrChunks = [];
       this.agentProcess.stderr?.on("data", (chunk: Uint8Array) => {
         const text = new TextDecoder().decode(chunk);
@@ -536,7 +557,10 @@ export class ACPLanguageModel implements LanguageModelV3 {
     };
 
     try {
-      const initResult = await this.connection.initialize(initConfig);
+      const initResult = await this.whileAgentRuns(
+        this.connection.initialize(initConfig),
+      );
+      this.agentCapabilities = initResult.agentCapabilities ?? null;
       const authMethods = initResult.authMethods ?? [];
       this.availableAuthMethodIds = authMethods.map((a) => a.id);
 
@@ -630,7 +654,7 @@ export class ACPLanguageModel implements LanguageModelV3 {
       }
 
       // Start a fresh session
-      if (this.config.existingSessionId) {
+      if (this.config.existingSessionId && !this.sessionWasReset) {
         // Note: loadSession typically assumes servers are already known or config is separate?
         // Protocol says loadSession usually just resumes.
         // But if we want to Add tools to a loaded session, we might need newSession logic?
@@ -760,7 +784,7 @@ export class ACPLanguageModel implements LanguageModelV3 {
   ): Promise<void> {
     await this.withLazyAuthRetry("session setup", async () => {
       await this.connectClient();
-      await this.startSession(acpTools);
+      await this.whileAgentRuns(this.startSession(acpTools));
     });
   }
 
@@ -777,6 +801,86 @@ export class ACPLanguageModel implements LanguageModelV3 {
    */
   getSessionId(): string | null {
     return this.sessionId;
+  }
+
+  /** Fails `operation` if the agent process ends before it settles. */
+  private whileAgentRuns<T>(operation: Promise<T>): Promise<T> {
+    return this.agentExit
+      ? Promise.race([operation, this.agentExit])
+      : operation;
+  }
+
+  /**
+   * Whether the agent process was started and has not exited.
+   */
+  isAgentRunning(): boolean {
+    const child = this.agentProcess;
+    return child !== null && child.exitCode === null &&
+      child.signalCode === null;
+  }
+
+  /**
+   * Whether the agent advertised `session/close` when it was initialized.
+   * Always false before the connection is initialized.
+   */
+  canCloseSession(): boolean {
+    const capabilities = this.agentCapabilities?.sessionCapabilities as
+      | { close?: unknown }
+      | undefined;
+    return !!capabilities?.close;
+  }
+
+  /**
+   * Closes the current session and keeps the agent process running. The next
+   * call starts a new session on that process, with its own tool proxy and with
+   * the given model and mode. Leaving one out selects the agent's default, not
+   * the previous choice.
+   *
+   * Waits for the active turn to finish. A turn that ended on a client tool
+   * call counts as finished, and closing the session stops the agent's side of
+   * it. Throws if the agent cannot close sessions or fails to; call
+   * forceCleanup() then, because the process is in an unknown state.
+   */
+  async resetSession(
+    selection: { modelId?: string; modeId?: string } = {},
+  ): Promise<void> {
+    const { waitForPrevious, finishTurn } = this.beginTurn();
+    await waitForPrevious.catch(() => {});
+
+    try {
+      const sessionId = this.sessionId;
+      if (sessionId && !this.canCloseSession()) {
+        throw new Error("The agent does not support session/close");
+      }
+
+      // Forget the session before closing it, so its late updates are dropped.
+      this.sessionId = null;
+      this.sessionResponse = null;
+      this.currentModelId = null;
+      this.currentModeId = null;
+      this.isFreshSession = true;
+      this.sessionWasReset = true;
+      this.modelId = selection.modelId!;
+      this.modeId = selection.modeId;
+
+      try {
+        if (sessionId) {
+          // This SDK version has no method for session/close.
+          await this.whileAgentRuns(
+            this.connection!.extMethod("session/close", { sessionId }),
+          );
+        }
+      } catch (error) {
+        throw toCatchableError(error, this.stderrChunks.join(""));
+      } finally {
+        // Tools are bound when a session is created, so each one gets a proxy.
+        this.toolProxyHost?.stop();
+        this.toolProxyHost = null;
+        this.stderrChunks = [];
+      }
+    } finally {
+      finishTurn();
+    }
   }
 
   /**
@@ -895,8 +999,10 @@ export class ACPLanguageModel implements LanguageModelV3 {
       const response = await this.withLazyAuthRetry(
         "prompt",
         () =>
-          this.connection!.prompt(
-            request as Parameters<ClientSideConnection["prompt"]>[0],
+          this.whileAgentRuns(
+            this.connection!.prompt(
+              request as Parameters<ClientSideConnection["prompt"]>[0],
+            ),
           ),
       );
       this.debug.appendPromptResponse(response);
@@ -1048,12 +1154,15 @@ export class ACPLanguageModel implements LanguageModelV3 {
       this.agentProcess.stderr?.destroy();
       this.agentProcess = null;
     }
+    this.agentExit = null;
     this.connection = null;
     this.sessionId = null;
     this.sessionResponse = null;
     this.client = null;
     this.stderrChunks = [];
     this.availableAuthMethodIds = [];
+    this.agentCapabilities = null;
+    this.sessionWasReset = false;
   }
 
   /**
@@ -1124,10 +1233,13 @@ export class ACPLanguageModel implements LanguageModelV3 {
   ): void {
     this.debug.appendAgentMessage(notification);
 
+    // A turn of an earlier session can still be running; its output is not ours.
+    if (notification.sessionId !== this.sessionId) return;
+
     const update = notification.update;
     switch (update.sessionUpdate) {
       case "config_option_update":
-        if (this.sessionResponse && notification.sessionId === this.sessionId) {
+        if (this.sessionResponse) {
           this.sessionResponse = {
             ...this.sessionResponse,
             configOptions: update.configOptions,
@@ -1759,6 +1871,8 @@ export class ACPLanguageModel implements LanguageModelV3 {
 
             // If client tool was detected, stream is already closed
             if (result.type === "client-tool") {
+              // Later updates of this turn must not reach the closed controller.
+              controllerClosed = true;
               return;
             }
 
@@ -1799,6 +1913,8 @@ export class ACPLanguageModel implements LanguageModelV3 {
                 type: "error",
                 error: toCatchableError(error, this.stderrChunks.join("")),
               });
+              controllerClosed = true;
+              controller.close();
             }
           } finally {
             options.abortSignal?.removeEventListener("abort", onAbort);

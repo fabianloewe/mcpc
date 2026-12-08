@@ -68,6 +68,34 @@ export class ACPProvider {
   }
 
   /**
+   * Whether the agent process was started and has not exited.
+   */
+  isAgentRunning(): boolean {
+    return this.model?.isAgentRunning() ?? false;
+  }
+
+  /**
+   * Whether the agent advertised `session/close`. Always false before the
+   * connection is initialized.
+   */
+  canCloseSession(): boolean {
+    return this.model?.canCloseSession() ?? false;
+  }
+
+  /**
+   * Closes the current session and keeps the agent process running, so that
+   * the next call starts a new session on it. Use with `persistSession`.
+   * The new session uses the given model and mode, or the agent's defaults.
+   *
+   * @see ACPLanguageModel.resetSession
+   */
+  resetSession(
+    selection?: { modelId?: string; modeId?: string },
+  ): Promise<void> {
+    return this.model?.resetSession(selection) ?? Promise.resolve();
+  }
+
+  /**
    * Initializes the session and returns session info (models, modes, meta).
    * Call this before prompting to discover available options.
    */

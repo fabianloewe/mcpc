@@ -3,7 +3,7 @@
  */
 
 import { assertEquals, assertExists, assertRejects } from "@std/assert";
-import { ACPLanguageModel } from "../src/language-model.ts";
+import { ACPLanguageModel, usageOf } from "../src/language-model.ts";
 import type { ACPProviderSettings } from "../src/types.ts";
 
 // Helper to create minimal provider settings
@@ -973,4 +973,133 @@ Deno.test("doStream - pre-aborted signal skips prompt and cancel entirely", asyn
   assertEquals((parts[0] as { type: string }).type, "stream-start");
   assertEquals(h.promptCount(), 0);
   assertEquals(h.cancelCount(), 0);
+});
+
+const reportedUsage = {
+  inputTokens: 12,
+  outputTokens: 30,
+  cachedReadTokens: 4000,
+  cachedWriteTokens: 500,
+  totalTokens: 4542,
+};
+
+const expectedUsage = {
+  inputTokens: { total: 4512, noCache: 12, cacheRead: 4000, cacheWrite: 500 },
+  outputTokens: { total: 30, text: undefined, reasoning: undefined },
+};
+
+function clientToolUpdate() {
+  return {
+    sessionId: "session-1",
+    update: {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call-1",
+      title: "mcp__acp-ai-sdk-tools__fs_write",
+      status: "completed",
+      rawOutput: [{
+        type: "text",
+        text: JSON.stringify({
+          isClientTool: true,
+          toolName: "fs_write",
+          args: {},
+        }),
+      }],
+    },
+  };
+}
+
+Deno.test("usageOf - adds the cache counters to the input total", () => {
+  assertEquals(
+    usageOf({ stopReason: "end_turn", usage: reportedUsage }),
+    expectedUsage,
+  );
+});
+
+Deno.test("usageOf - leaves every count unknown without a usage", () => {
+  const usage = usageOf({ stopReason: "end_turn" });
+  assertEquals(usage.inputTokens.total, undefined);
+  assertEquals(usage.outputTokens.total, undefined);
+  assertEquals(usageOf(undefined).inputTokens.noCache, undefined);
+});
+
+Deno.test("usageOf - ignores counts that are not numbers of tokens", () => {
+  const usage = usageOf({
+    usage: { inputTokens: "12", outputTokens: -1, cachedReadTokens: NaN },
+  });
+  assertEquals(usage.inputTokens.total, undefined);
+  assertEquals(usage.inputTokens.cacheRead, undefined);
+  assertEquals(usage.outputTokens.total, undefined);
+});
+
+Deno.test("doStream - a normal finish carries the reported usage", async () => {
+  const h = setupMockModel();
+  const { stream } = await h.model.doStream(basicOptions as never);
+  h.promptDeferreds[0].resolve(
+    { stopReason: "end_turn", usage: reportedUsage } as never,
+  );
+  const parts = await readAll(stream);
+  const finish = parts.find((p) => (p as { type: string }).type === "finish");
+  assertEquals((finish as { usage: unknown }).usage, expectedUsage);
+});
+
+Deno.test("doGenerate - the result carries the reported usage", async () => {
+  const h = setupMockModel();
+  const result = h.model.doGenerate(basicOptions as never);
+  await tick();
+  h.promptDeferreds[0].resolve(
+    { stopReason: "end_turn", usage: reportedUsage } as never,
+  );
+  assertEquals((await result).usage, expectedUsage);
+});
+
+Deno.test("doStream - a client tool cancels the turn and finishes with its usage", async () => {
+  const h = setupMockModel();
+  const { stream } = await h.model.doStream(basicOptions as never);
+  const reader = stream.getReader();
+  await reader.read(); // stream-start
+  h.updateHandler()!(clientToolUpdate());
+
+  const parts: Array<{ type: string }> = [];
+  for (;;) {
+    const next = reader.read();
+    await tick();
+    if (h.cancelCount() === 1) {
+      h.promptDeferreds[0].resolve(
+        { stopReason: "cancelled", usage: reportedUsage } as never,
+      );
+    }
+    const { done, value } = await next;
+    if (done) break;
+    parts.push(value);
+  }
+
+  assertEquals(h.cancelCount(), 1);
+  const finish = parts.find((p) => p.type === "finish") as unknown as {
+    finishReason: { unified: string };
+    usage: unknown;
+  };
+  assertEquals(finish.finishReason.unified, "tool-calls");
+  assertEquals(finish.usage, expectedUsage);
+});
+
+Deno.test("doStream - a client tool whose agent never answers finishes with unknown usage", async () => {
+  const h = setupMockModel();
+  const { stream } = await h.model.doStream(basicOptions as never);
+  const reader = stream.getReader();
+  await reader.read(); // stream-start
+  h.updateHandler()!(clientToolUpdate());
+
+  const rest: Array<
+    { type: string; usage?: { inputTokens: { total?: number } } }
+  > = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    rest.push(value);
+  }
+  const finish = rest.find((p) => p.type === "finish");
+  assertExists(finish);
+  assertEquals(finish.usage?.inputTokens.total, undefined);
+  // Updates after the tool call must not reach the closed stream.
+  h.updateHandler()!(clientToolUpdate());
 });

@@ -4,6 +4,7 @@ import type {
   LanguageModelV3Content,
   LanguageModelV3GenerateResult,
   LanguageModelV3StreamPart,
+  LanguageModelV3Usage,
 } from "@ai-sdk/provider";
 import {
   type AgentCapabilities,
@@ -81,6 +82,53 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | void> {
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+}
+
+/**
+ * How long a turn that ended at a client tool waits for the agent's answer to
+ * its cancel, which carries the turn's token counts.
+ */
+const CLIENT_TOOL_USAGE_TIMEOUT_MS = 2_000;
+
+/** Token counts as an agent reports them in a prompt response (ACP `Usage`). */
+interface ACPUsage {
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  cachedReadTokens?: unknown;
+  cachedWriteTokens?: unknown;
+  thoughtTokens?: unknown;
+}
+
+const tokenCount = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+
+/**
+ * The AI SDK usage of a prompt response. ACP's `inputTokens` excludes the cache
+ * counters, while the AI SDK's input total includes them. Without a `usage`
+ * every count stays unknown.
+ */
+export function usageOf(response: unknown): LanguageModelV3Usage {
+  const usage = (response as { usage?: ACPUsage } | undefined)?.usage;
+  const input = tokenCount(usage?.inputTokens);
+  const cacheRead = tokenCount(usage?.cachedReadTokens);
+  const cacheWrite = tokenCount(usage?.cachedWriteTokens);
+  return {
+    inputTokens: {
+      total: input === undefined
+        ? undefined
+        : input + (cacheRead ?? 0) + (cacheWrite ?? 0),
+      noCache: input,
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: tokenCount(usage?.outputTokens),
+      text: undefined,
+      reasoning: tokenCount(usage?.thoughtTokens),
+    },
+  };
 }
 
 function getACPResponse(response: ACPPromptResponse) {
@@ -1510,34 +1558,9 @@ export class ACPLanguageModel implements LanguageModelV3 {
             this.emitRawContent(controller, { content, toolCallId });
           }
 
-          // Trigger stream termination - this will resolve the prompt() call
-          // and close the stream with 'tool-calls' finish reason
-          if (this.clientToolAbort) {
-            // Emit finish with 'tool-calls' reason to indicate pending client tool
-            controller.enqueue({
-              type: "finish",
-              finishReason: {
-                unified: "tool-calls",
-                raw: undefined,
-              },
-              usage: {
-                inputTokens: {
-                  total: undefined,
-                  noCache: undefined,
-                  cacheRead: undefined,
-                  cacheWrite: undefined,
-                },
-                outputTokens: {
-                  total: undefined,
-                  text: undefined,
-                  reasoning: undefined,
-                },
-              },
-            });
-            controller.close();
-            this.clientToolAbort.resolve();
-            this.cleanup();
-          }
+          // doStream cancels the turn and finishes the stream with the
+          // 'tool-calls' reason once the agent has answered with its usage.
+          this.clientToolAbort?.resolve();
           // Skip emitting tool-result for client tools
           break;
         }
@@ -1708,19 +1731,7 @@ export class ACPLanguageModel implements LanguageModelV3 {
           raw: response.stopReason,
         },
         providerMetadata: getACPResponse(response),
-        usage: {
-          inputTokens: {
-            total: undefined,
-            noCache: undefined,
-            cacheRead: undefined,
-            cacheWrite: undefined,
-          },
-          outputTokens: {
-            total: undefined,
-            text: undefined,
-            reasoning: undefined,
-          },
-        },
+        usage: usageOf(response),
         warnings: [],
       };
 
@@ -1869,10 +1880,25 @@ export class ACPLanguageModel implements LanguageModelV3 {
               clientToolPromise.then(() => ({ type: "client-tool" as const })),
             ]);
 
-            // If client tool was detected, stream is already closed
             if (result.type === "client-tool") {
-              // Later updates of this turn must not reach the closed controller.
+              // Later updates of this turn must not reach the stream. The
+              // agent answers the cancel with the turn's usage, which the
+              // finish carries; an agent that does not answer in time leaves
+              // the usage unknown.
               controllerClosed = true;
+              await cancelTurn();
+              const response = await withTimeout(
+                promptPromise.catch(() => undefined),
+                CLIENT_TOOL_USAGE_TIMEOUT_MS,
+              );
+              if (!consumerCancelled) {
+                controller.enqueue({
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: undefined },
+                  usage: usageOf(response),
+                });
+                controller.close();
+              }
               return;
             }
 
@@ -1891,19 +1917,7 @@ export class ACPLanguageModel implements LanguageModelV3 {
                 raw: response.stopReason,
               },
               providerMetadata: getACPResponse(response),
-              usage: {
-                inputTokens: {
-                  total: undefined,
-                  noCache: undefined,
-                  cacheRead: undefined,
-                  cacheWrite: undefined,
-                },
-                outputTokens: {
-                  total: undefined,
-                  text: undefined,
-                  reasoning: undefined,
-                },
-              },
+              usage: usageOf(response),
             });
             controllerClosed = true;
             controller.close();
